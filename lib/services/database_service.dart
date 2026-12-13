@@ -20,10 +20,44 @@ class DatabaseService {
     sqfliteFfiInit();
     final databaseFactory = databaseFactoryFfi;
 
-    final String dbDir = p.join(Directory.current.path, 'data_ascafe');
-    final Directory dir = Directory(dbDir);
-    if (!dir.existsSync()) {
-      dir.createSync(recursive: true);
+    final String rutaLocalActual = p.join(Directory.current.path, 'data_ascafe');
+    String dbDir = rutaLocalActual;
+    bool puedeEscribirActual = false;
+    try {
+      final Directory dActual = Directory(rutaLocalActual);
+      if (!dActual.existsSync()) {
+        dActual.createSync(recursive: true);
+      }
+      final File prueba = File(p.join(rutaLocalActual, '.write_test'));
+      prueba.writeAsStringSync('ok', flush: true);
+      if (prueba.existsSync()) {
+        prueba.deleteSync();
+        puedeEscribirActual = true;
+      }
+    } catch (_) {
+      puedeEscribirActual = false;
+    }
+    if (!puedeEscribirActual) {
+      final String localAppData = (Platform.environment['LOCALAPPDATA'] ?? '').trim();
+      final String baseUsuario = localAppData.isNotEmpty ? localAppData : Directory.systemTemp.path;
+      dbDir = p.join(baseUsuario, 'AScafe', 'data_ascafe');
+      final Directory dUsuario = Directory(dbDir);
+      if (!dUsuario.existsSync()) {
+        dUsuario.createSync(recursive: true);
+      }
+      try {
+        final Directory origenPrevio = Directory(rutaLocalActual);
+        if (origenPrevio.existsSync()) {
+          for (final FileSystemEntity ent in origenPrevio.listSync(recursive: false)) {
+            if (ent is File) {
+              final String destinoArchivo = p.join(dbDir, p.basename(ent.path));
+              if (!File(destinoArchivo).existsSync()) {
+                ent.copySync(destinoArchivo);
+              }
+            }
+          }
+        }
+      } catch (_) {}
     }
 
     final String dbPath = p.join(dbDir, 'ascafe_pos.db');

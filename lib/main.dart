@@ -4,7 +4,6 @@ import 'dart:convert';
 import 'dart:io';
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
-import 'package:file_picker/file_picker.dart';
 import 'package:url_launcher/url_launcher.dart';
 import 'package:sqflite_common_ffi/sqflite_ffi.dart';
 import 'constants.dart';
@@ -49,12 +48,12 @@ class EventoPagoYape {
 
     return EventoPagoYape(
       id: mapa['id']?.toString() ?? 'YAPE-${DateTime.now().millisecondsSinceEpoch}',
-      origen: mapa['origen']?.toString() ?? 'YAPE_BOLIVIA',
+      origen: mapa['origen']?.toString() ?? 'BANCO_BOLIVIA',
       empresa: mapa['empresa']?.toString() ?? 'Avrora Soft - Vibola LLC',
       monto: montoNum.toDouble(),
       moneda: mapa['moneda']?.toString() ?? 'BOB',
-      pagador: mapa['pagador']?.toString() ?? 'Cliente Yape QR',
-      titulo: mapa['titulo']?.toString() ?? 'Pago QR Recibido',
+      pagador: mapa['pagador']?.toString() ?? 'Cliente Banco QR',
+      titulo: mapa['titulo']?.toString() ?? 'Abono Recibido',
       mensaje: mapa['mensaje']?.toString() ?? '',
       fechaHora: fecha,
     );
@@ -161,7 +160,6 @@ Future<void> main() async {
     databaseFactory = databaseFactoryFfi;
   }
 
-  // Iniciar receptor UDP local para Yape de manera automática
   YapeUdpReceptor.instance.iniciarEscucha(puerto: 45455);
 
   try {
@@ -225,7 +223,7 @@ class _VerificadorLicenciaInitState extends State<VerificadorLicenciaInit> {
       String contenidoLicencia = config['serial_activacion']?.toString() ?? '';
       String uidActual = await LicenseService.instance.obtenerUIDPlacaBase();
 
-      bool esValido = LicenseService.instance.validarLicenciaArchivo(contenidoLicencia, uidActual);
+      bool esValido = LicenseService.instance.validarLicenciaArchivo(contenidoLicencia, uidActual, clienteOpcional: (config['nombre_negocio'] ?? '').toString());
 
       if (esValido) {
         final incluyeContaduria = LicenseService.instance.licenciaIncluyeContaduria(contenidoLicencia);
@@ -279,24 +277,54 @@ class ActivacionScreen extends StatefulWidget {
 class _ActivacionScreenState extends State<ActivacionScreen> {
   String _uidHardware = 'Leyendo hardware...';
   bool _cargandoUid = true;
+  bool _activando = false;
+
+  final TextEditingController _clienteCtrl = TextEditingController();
+  final TextEditingController _serialCtrl = TextEditingController();
 
   @override
   void initState() {
     super.initState();
-    _cargarUID();
+    _cargarUIDYDatos();
   }
 
-  Future<void> _cargarUID() async {
-    String uid = await LicenseService.instance.obtenerUIDPlacaBase();
+  @override
+  void dispose() {
+    _clienteCtrl.dispose();
+    _serialCtrl.dispose();
+    super.dispose();
+  }
+
+  Future _cargarUIDYDatos() async {
+    final uid = (await LicenseService.instance.obtenerUIDPlacaBase()).toString();
+    String clienteGuardado = '';
+    String serialGuardado = '';
+    try {
+      final cfg = await DatabaseService.instance.obtenerConfiguracionNegocio();
+      clienteGuardado = (cfg['nombre_negocio'] ?? '').toString().trim();
+      serialGuardado = (cfg['serial_activacion'] ?? '').toString().trim();
+      if (clienteGuardado.toLowerCase() == 'ascafe') {
+        clienteGuardado = '';
+      }
+    } catch (_) {}
+
+    if (!mounted) return;
     setState(() {
       _uidHardware = uid;
+      if (_clienteCtrl.text.trim().isEmpty && clienteGuardado.isNotEmpty) {
+        _clienteCtrl.text = clienteGuardado;
+      }
+      if (_serialCtrl.text.trim().isEmpty &&
+          LicenseService.instance.esSerialUniversal25ValidoFormato(serialGuardado)) {
+        _serialCtrl.text = serialGuardado;
+      }
       _cargandoUid = false;
     });
   }
 
-  Future<void> _enviarWhatsApp() async {
+  Future _enviarWhatsApp() async {
     const String telefonoEmpresa = '59173995224';
-    String mensaje = Uri.encodeComponent(
+    final mensaje = Uri.encodeComponent(
       'Hola, necesito activar el sistema AScafe de ${AppConstants.empresaNombre}.\nMi UID de placa base es: *$_uidHardware*',
     );
 
@@ -306,179 +334,250 @@ class _ActivacionScreenState extends State<ActivacionScreen> {
     }
   }
 
-  Future<void> _importarArchivoLicencia() async {
+  Future _pegarSerialPortapapeles() async {
+    final data = await Clipboard.getData('text/plain');
+    final raw = (data?.text ?? '').trim().toUpperCase();
+    if (raw.isEmpty) return;
+
+    final match25 = RegExp(r'[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}').firstMatch(raw);
+    final serialExtraido = match25 != null ? match25.group(0)! : raw;
+
+    if (!mounted) return;
+    setState(() {
+      _serialCtrl.text = serialExtraido;
+    });
+  }
+
+  Future _activarConSerial25() async {
+    final cliente = _clienteCtrl.text.trim();
+    final serial = _serialCtrl.text.trim().toUpperCase();
+
+    if (cliente.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: Colors.redAccent,
+          content: Text('Ingrese el nombre del cliente o establecimiento.'),
+        ),
+      );
+      return;
+    }
+
+    if (!LicenseService.instance.esSerialUniversal25ValidoFormato(serial)) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(
+          backgroundColor: Colors.redAccent,
+          content: Text('Ingrese un serial de 25 caracteres (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX).'),
+        ),
+      );
+      return;
+    }
+
+    setState(() => _activando = true);
     try {
-      FilePickerResult? result = await FilePicker.platform.pickFiles(
-        type: FileType.custom,
-        allowedExtensions: ['av'],
-        allowMultiple: false,
+      final res = await LicenseService.instance.activarYGuardarSerial(
+        serial: serial,
+        cliente: cliente,
       );
 
-      if (result != null && result.files.single.path != null) {
-        String filePath = result.files.single.path!;
-        File archivo = File(filePath);
-        String contenidoLicencia = await archivo.readAsString();
-
-        bool esValida = LicenseService.instance.validarLicenciaArchivo(contenidoLicencia, _uidHardware);
-
-        if (esValida) {
-          final incluyeContaduria = LicenseService.instance.licenciaIncluyeContaduria(contenidoLicencia);
-          final detalles = LicenseService.instance.obtenerDetallesLicencia(contenidoLicencia);
-          final clienteNeg = detalles?['cliente']?.toString().trim() ?? '';
-
-          final Map<String, String> datosGuardar = {
-            'serial_activacion': contenidoLicencia.trim(),
-            'modulo_contaduria_activo': incluyeContaduria ? 'true' : 'false',
-          };
-          if (clienteNeg.isNotEmpty) {
-            datosGuardar['nombre_negocio'] = clienteNeg;
-          }
-
-          await DatabaseService.instance.guardarConfiguracionNegocio(datosGuardar);
-
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            SnackBar(
-              backgroundColor: Colors.green,
-              content: Text(
-                incluyeContaduria
-                    ? '✅ ¡Licencia .av activada con éxito! (Módulo de Contaduría INCLUIDO)'
-                    : '✅ ¡Licencia .av Estándar activada con éxito!',
-              ),
-            ),
-          );
-          widget.onLicenciaAceptada();
-        } else {
-          if (!mounted) return;
-          ScaffoldMessenger.of(context).showSnackBar(
-            const SnackBar(
-              backgroundColor: Colors.redAccent,
-              content: Text('❌ El archivo de licencia no es válido o pertenece a otra PC.'),
-            ),
-          );
-        }
+      if (!mounted) return;
+      if (res is Map && res['ok'] == true) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          const SnackBar(
+            backgroundColor: Colors.green,
+            content: Text('Licencia activada con exito para Avrora Soft - Vibola LLC.'),
+          ),
+        );
+        widget.onLicenciaAceptada();
+      } else {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(
+            backgroundColor: Colors.redAccent,
+            content: Text((res is Map ? res['motivo'] : null)?.toString() ?? 'El serial no es valido o pertenece a otro equipo.'),
+          ),
+        );
       }
     } catch (e) {
       if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
           backgroundColor: Colors.redAccent,
-          content: Text('Error al procesar el archivo de licencia: $e'),
+          content: Text('Error al activar el serial: $e'),
         ),
       );
+    } finally {
+      if (mounted) {
+        setState(() => _activando = false);
+      }
     }
   }
 
   @override
   Widget build(BuildContext context) {
+    final infoLeida = LicenseService.instance.decodificarSerialUniversal25(_serialCtrl.text);
+
     return Scaffold(
       backgroundColor: const Color(0xFF0A0F1D),
       body: Center(
-        child: Container(
-          width: 480,
-          padding: const EdgeInsets.all(28),
-          decoration: BoxDecoration(
-            color: const Color(0xFF0E1626),
-            borderRadius: BorderRadius.circular(16),
-            border: Border.all(color: const Color(0xFFFFAB00), width: 1.5),
-          ),
-          child: _cargandoUid
-              ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFAB00)))
-              : Column(
-                  mainAxisSize: MainAxisSize.min,
-                  crossAxisAlignment: CrossAxisAlignment.center,
-                  children: [
-                    const Text(
-                      '🔒 Activación de Licencia - AScafe',
-                      style: TextStyle(color: Color(0xFFFFAB00), fontSize: 20, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 6),
-                    const Text(
-                      AppConstants.empresaNombre,
-                      style: TextStyle(color: Color(0xFF00E5FF), fontSize: 13, fontWeight: FontWeight.bold),
-                    ),
-                    const SizedBox(height: 10),
-                    const Text(
-                      'Este sistema está vinculado al hardware de su PC. Copie su UID o envíelo por WhatsApp para obtener su archivo license.av.',
-                      textAlign: TextAlign.center,
-                      style: TextStyle(color: Colors.grey, fontSize: 13),
-                    ),
-                    const SizedBox(height: 20),
-                    const Align(
-                      alignment: Alignment.centerLeft,
-                      child: Text(
-                        'UID de la Placa Base (Hardware ID):',
-                        style: TextStyle(color: Color(0xFF00E5FF), fontSize: 12, fontWeight: FontWeight.bold),
+        child: SingleChildScrollView(
+          padding: const EdgeInsets.all(16),
+          child: Container(
+            width: 500,
+            padding: const EdgeInsets.all(24),
+            decoration: BoxDecoration(
+              color: const Color(0xFF0E1626),
+              borderRadius: BorderRadius.circular(16),
+              border: Border.all(color: const Color(0xFFFFAB00), width: 1.5),
+            ),
+            child: _cargandoUid
+                ? const Center(child: CircularProgressIndicator(color: Color(0xFFFFAB00)))
+                : Column(
+                    mainAxisSize: MainAxisSize.min,
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      const Icon(Icons.verified, color: Color(0xFFFFAB00), size: 40),
+                      const SizedBox(height: 8),
+                      const Text(
+                        'Activacion de Licencia - AScafe',
+                        style: TextStyle(color: Color(0xFFFFAB00), fontSize: 20, fontWeight: FontWeight.bold),
                       ),
-                    ),
-                    const SizedBox(height: 6),
-                    Container(
-                      padding: const EdgeInsets.all(12),
-                      decoration: BoxDecoration(
-                        color: const Color(0xFF131C31),
-                        borderRadius: BorderRadius.circular(8),
-                        border: Border.all(color: Colors.white24),
+                      const SizedBox(height: 4),
+                      const Text(
+                        'Avrora Soft - Vibola LLC',
+                        style: TextStyle(color: Color(0xFF00E5FF), fontSize: 13, fontWeight: FontWeight.bold),
                       ),
-                      child: Row(
-                        mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                        children: [
-                          Expanded(
-                            child: Text(
-                              _uidHardware,
-                              style: const TextStyle(
-                                color: Colors.white,
-                                fontWeight: FontWeight.bold,
-                                fontSize: 14,
-                                letterSpacing: 1.1,
-                              ),
-                              overflow: TextOverflow.ellipsis,
-                            ),
-                          ),
-                          IconButton(
-                            icon: const Icon(Icons.copy, color: Color(0xFFFFAB00), size: 20),
-                            tooltip: 'Copiar UID',
-                            onPressed: () {
-                              Clipboard.setData(ClipboardData(text: _uidHardware));
-                              ScaffoldMessenger.of(context).showSnackBar(
-                                const SnackBar(
-                                  content: Text('UID copiado al portapapeles'),
+                      const SizedBox(height: 10),
+                      const Text(
+                        'Copie su UID o envielo por WhatsApp y pegue su serial de 25 caracteres.',
+                        textAlign: TextAlign.center,
+                        style: TextStyle(color: Colors.grey, fontSize: 13),
+                      ),
+                      const SizedBox(height: 16),
+                      const Align(
+                        alignment: Alignment.centerLeft,
+                        child: Text(
+                          'UID de la Placa Base (Hardware ID):',
+                          style: TextStyle(color: Color(0xFF00E5FF), fontSize: 12, fontWeight: FontWeight.bold),
+                        ),
+                      ),
+                      const SizedBox(height: 6),
+                      Container(
+                        padding: const EdgeInsets.all(10),
+                        decoration: BoxDecoration(
+                          color: const Color(0xFF131C31),
+                          borderRadius: BorderRadius.circular(8),
+                          border: Border.all(color: Colors.white24),
+                        ),
+                        child: Row(
+                          mainAxisAlignment: MainAxisAlignment.spaceBetween,
+                          children: [
+                            Expanded(
+                              child: Text(
+                                _uidHardware,
+                                style: const TextStyle(
+                                  color: Colors.white,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13.5,
+                                  letterSpacing: 1.0,
                                 ),
-                              );
-                            },
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                            IconButton(
+                              icon: const Icon(Icons.copy, color: Color(0xFFFFAB00), size: 20),
+                              tooltip: 'Copiar UID',
+                              onPressed: () {
+                                Clipboard.setData(ClipboardData(text: _uidHardware));
+                                ScaffoldMessenger.of(context).showSnackBar(
+                                  const SnackBar(
+                                    content: Text('UID copiado al portapapeles'),
+                                  ),
+                                );
+                              },
+                            ),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: Colors.green,
+                          foregroundColor: Colors.white,
+                          minimumSize: const Size(double.infinity, 42),
+                        ),
+                        onPressed: _enviarWhatsApp,
+                        icon: const Icon(Icons.chat, size: 18),
+                        label: const Text(
+                          'Enviar UID por WhatsApp (+591 73995224)',
+                          style: TextStyle(fontWeight: FontWeight.bold, fontSize: 13),
+                        ),
+                      ),
+                      const Divider(color: Colors.white24, height: 24),
+                      TextField(
+                        controller: _clienteCtrl,
+                        style: const TextStyle(color: Colors.white),
+                        decoration: const InputDecoration(
+                          labelText: 'Nombre del Cliente / Establecimiento',
+                          filled: true,
+                          fillColor: Color(0xFF131C31),
+                          border: OutlineInputBorder(),
+                          prefixIcon: Icon(Icons.store, color: Color(0xFFFFAB00)),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: _serialCtrl,
+                        onChanged: (_) => setState(() {}),
+                        style: const TextStyle(
+                          color: Color(0xFF00E5FF),
+                          fontWeight: FontWeight.bold,
+                          fontFamily: 'Consolas',
+                          letterSpacing: 1.0,
+                        ),
+                        decoration: InputDecoration(
+                          labelText: 'Serial de 25 Caracteres (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)',
+                          filled: true,
+                          fillColor: const Color(0xFF131C31),
+                          border: const OutlineInputBorder(),
+                          prefixIcon: const Icon(Icons.vpn_key, color: Color(0xFFFFAB00)),
+                          suffixIcon: IconButton(
+                            icon: const Icon(Icons.content_paste, color: Color(0xFFFFAB00)),
+                            tooltip: 'Pegar serial desde el portapapeles',
+                            onPressed: _pegarSerialPortapapeles,
                           ),
-                        ],
+                        ),
                       ),
-                    ),
-                    const SizedBox(height: 20),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: Colors.green,
-                        foregroundColor: Colors.white,
-                        minimumSize: const Size(double.infinity, 45),
+                      if (infoLeida != null) ...[
+                        const SizedBox(height: 8),
+                        Text(
+                          infoLeida['es_perpetua'] == true
+                              ? 'Vigencia: PERPETUA  |  Modulos: ${infoLeida['sec_modulos']}'
+                              : 'Vigencia: ${infoLeida['meses']} meses  |  Modulos: ${infoLeida['sec_modulos']}',
+                          style: const TextStyle(color: Color(0xFF00E676), fontSize: 12, fontWeight: FontWeight.bold),
+                        ),
+                      ],
+                      const SizedBox(height: 16),
+                      ElevatedButton.icon(
+                        style: ElevatedButton.styleFrom(
+                          backgroundColor: const Color(0xFF00E5FF),
+                          foregroundColor: Colors.black,
+                          minimumSize: const Size(double.infinity, 48),
+                        ),
+                        onPressed: _activando ? null : _activarConSerial25,
+                        icon: _activando
+                            ? const SizedBox(
+                                width: 18,
+                                height: 18,
+                                child: CircularProgressIndicator(strokeWidth: 2, color: Colors.black),
+                              )
+                            : const Icon(Icons.check_circle, size: 20),
+                        label: Text(
+                          _activando ? 'Validando Serial...' : 'Activar / Cambiar Serial',
+                          style: const TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
+                        ),
                       ),
-                      onPressed: _enviarWhatsApp,
-                      icon: const Icon(Icons.chat),
-                      label: const Text(
-                        'Enviar UID por WhatsApp (+591 73995224)',
-                        style: TextStyle(fontWeight: FontWeight.bold),
-                      ),
-                    ),
-                    const Divider(color: Colors.white24, height: 30),
-                    ElevatedButton.icon(
-                      style: ElevatedButton.styleFrom(
-                        backgroundColor: const Color(0xFF00E5FF),
-                        foregroundColor: Colors.black,
-                        minimumSize: const Size(double.infinity, 48),
-                      ),
-                      onPressed: _importarArchivoLicencia,
-                      icon: const Icon(Icons.folder_open, size: 20),
-                      label: const Text(
-                        'Importar Archivo de Licencia (.av)',
-                        style: TextStyle(fontWeight: FontWeight.bold, fontSize: 14),
-                      ),
-                    ),
-                  ],
-                ),
+                    ],
+                  ),
+          ),
         ),
       ),
     );
@@ -545,7 +644,7 @@ class MainShellScreenState extends State<MainShellScreen> {
             SnackBar(
               backgroundColor: Colors.orangeAccent,
               duration: const Duration(seconds: 8),
-              content: Text('⚠️ Su licencia vence en $diasRestantes días. Contacte a soporte para su renovación.'),
+              content: Text('⚠️ Su licencia vence en $diasRestantes días. Contacte a soporte de Avrora Soft - Vibola LLC.'),
             ),
           );
         }
@@ -741,7 +840,7 @@ class MainShellScreenState extends State<MainShellScreen> {
                     const Center(
                       child: Column(
                         children: [
-                          Text('☕', style: TextStyle(fontSize: 40)),
+                          Icon(Icons.point_of_sale, size: 48, color: Color(0xFFFFAB00)),
                           SizedBox(height: 8),
                           Text(
                             'AScafe - Control de Acceso',
@@ -753,20 +852,26 @@ class MainShellScreenState extends State<MainShellScreen> {
                           ),
                           SizedBox(height: 4),
                           Text(
-                            'Avrora Soft - Vibola LLC | Ingreso Obligatorio con Credenciales',
+                            'Avrora Soft - Vibola LLC | Ingreso con Credenciales',
                             style: TextStyle(color: Colors.white54, fontSize: 11),
                           ),
                         ],
                       ),
                     ),
                     const Divider(color: Colors.white24, height: 28),
-                    const Text(
-                      '👤 Seleccione su Usuario / Cajero:',
-                      style: TextStyle(
-                        color: Color(0xFF00E5FF),
-                        fontSize: 13,
-                        fontWeight: FontWeight.bold,
-                      ),
+                    const Row(
+                      children: [
+                        Icon(Icons.person_outline, size: 18, color: Color(0xFF00E5FF)),
+                        SizedBox(width: 8),
+                        Text(
+                          'Seleccione su Usuario / Cajero:',
+                          style: TextStyle(
+                            color: Color(0xFF00E5FF),
+                            fontSize: 13,
+                            fontWeight: FontWeight.bold,
+                          ),
+                        ),
+                      ],
                     ),
                     const SizedBox(height: 8),
                     Container(
@@ -813,18 +918,30 @@ class MainShellScreenState extends State<MainShellScreen> {
                       child: Column(
                         crossAxisAlignment: CrossAxisAlignment.start,
                         children: [
-                          Text(
-                            '🖥️ Caja Asignada: $cajaDelSeleccionado',
-                            style: const TextStyle(
-                              color: Colors.greenAccent,
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
+                          Row(
+                            children: [
+                              const Icon(Icons.storefront, size: 16, color: Colors.greenAccent),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Caja Asignada: $cajaDelSeleccionado',
+                                style: const TextStyle(
+                                  color: Colors.greenAccent,
+                                  fontWeight: FontWeight.bold,
+                                  fontSize: 13,
+                                ),
+                              ),
+                            ],
                           ),
-                          const SizedBox(height: 4),
-                          Text(
-                            '🛡️ Nivel de Acceso: $rolDelSeleccionado',
-                            style: const TextStyle(color: Colors.white70, fontSize: 11),
+                          const SizedBox(height: 6),
+                          Row(
+                            children: [
+                              const Icon(Icons.security, size: 16, color: Colors.white70),
+                              const SizedBox(width: 6),
+                              Text(
+                                'Nivel de Acceso: $rolDelSeleccionado',
+                                style: const TextStyle(color: Colors.white70, fontSize: 11),
+                              ),
+                            ],
                           ),
                         ],
                       ),
@@ -836,8 +953,9 @@ class MainShellScreenState extends State<MainShellScreen> {
                       style: const TextStyle(color: Colors.white),
                       onSubmitted: (_) => _iniciarSesion(),
                       decoration: InputDecoration(
-                        labelText: '🔑 Contraseña de Usuario',
+                        labelText: 'Contraseña de Usuario',
                         labelStyle: const TextStyle(color: Color(0xFF00E5FF)),
+                        prefixIcon: const Icon(Icons.lock_outline, color: Color(0xFF00E5FF)),
                         filled: true,
                         fillColor: const Color(0xFF0A0F1D),
                         border: OutlineInputBorder(borderRadius: BorderRadius.circular(10)),
@@ -970,23 +1088,39 @@ class MainShellScreenState extends State<MainShellScreen> {
                         const SizedBox(height: 10),
                         Align(
                           alignment: Alignment.centerLeft,
-                          child: Text(
-                            '🖥️ $nombreCajaActiva',
-                            style: const TextStyle(
-                              color: Color(0xFFFFAB00),
-                              fontWeight: FontWeight.bold,
-                              fontSize: 13,
-                            ),
-                            overflow: TextOverflow.ellipsis,
+                          child: Row(
+                            children: [
+                              const Icon(Icons.point_of_sale, size: 14, color: Color(0xFFFFAB00)),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  nombreCajaActiva,
+                                  style: const TextStyle(
+                                    color: Color(0xFFFFAB00),
+                                    fontWeight: FontWeight.bold,
+                                    fontSize: 13,
+                                  ),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
-                        const SizedBox(height: 2),
+                        const SizedBox(height: 4),
                         Align(
                           alignment: Alignment.centerLeft,
-                          child: Text(
-                            '👤 $nombreCajeroActivo (${esAdmin ? "Admin" : "Cajero"})',
-                            style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 11),
-                            overflow: TextOverflow.ellipsis,
+                          child: Row(
+                            children: [
+                              const Icon(Icons.person, size: 14, color: Color(0xFF00E5FF)),
+                              const SizedBox(width: 4),
+                              Expanded(
+                                child: Text(
+                                  '$nombreCajeroActivo (${esAdmin ? "Admin" : "Cajero"})',
+                                  style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 11),
+                                  overflow: TextOverflow.ellipsis,
+                                ),
+                              ),
+                            ],
                           ),
                         ),
                       ],

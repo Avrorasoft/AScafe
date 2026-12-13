@@ -1,7 +1,10 @@
+import 'dart:async';
 // Nombre del archivo: lib/views/admin_inventario_screen.dart
 
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import '../services/database_service.dart';
+import '../services/license_service.dart';
 import 'contaduria_screen.dart';
 
 class AdminInventarioScreen extends StatefulWidget {
@@ -124,6 +127,175 @@ class _AdminInventarioScreenState extends State<AdminInventarioScreen> {
               : '🔒 Módulo de Contaduría DESACTIVADO (Modo Licencia Básica).',
         ),
       ),
+    );
+  }
+
+  String _formatearCuentaRegresivaCafe(Duration diff) {
+    if (diff.isNegative || diff.inSeconds <= 0) return 'EXPIRADA';
+    final d = diff.inDays;
+    final h = diff.inHours % 24;
+    final m = diff.inMinutes % 60;
+    final s = diff.inSeconds % 60;
+    return '${d}d ${h.toString().padLeft(2, '0')}h ${m.toString().padLeft(2, '0')}m ${s.toString().padLeft(2, '0')}s';
+  }
+
+  Future _mostrarDialogoCambiarSerialAdmin() async {
+    final uidActual = (await LicenseService.instance.obtenerUIDPlacaBase()).toString();
+    final clienteActual = (_configNegocio['nombre_negocio'] ?? '').toString().trim();
+    final serialActual = (_configNegocio['serial_activacion'] ?? '').toString().trim();
+
+    final ctrlCliente = TextEditingController(
+      text: clienteActual.toLowerCase() == 'ascafe' ? '' : clienteActual,
+    );
+    final ctrlSerial = TextEditingController(text: serialActual);
+
+    if (!mounted) return;
+    Timer? dlgTimer;
+    await showDialog(
+      context: context,
+      builder: (ctx) {
+        return StatefulBuilder(
+          builder: (ctx, setModalState) {
+            dlgTimer ??= Timer.periodic(const Duration(seconds: 1), (_) {
+              if (!ctx.mounted) {
+                dlgTimer?.cancel();
+                return;
+              }
+              setModalState(() {});
+            });
+            final info = LicenseService.instance.decodificarSerialUniversal25(ctrlSerial.text);
+            return AlertDialog(
+              backgroundColor: const Color(0xFF0E1626),
+              shape: RoundedRectangleBorder(
+                borderRadius: BorderRadius.circular(14),
+                side: const BorderSide(color: Color(0xFFFFAB00), width: 1.5),
+              ),
+              title: const Text(
+                'Cambiar / Renovar Serial (25 Car)',
+                style: TextStyle(color: Color(0xFFFFAB00), fontWeight: FontWeight.bold),
+              ),
+              content: SingleChildScrollView(
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.stretch,
+                  children: [
+                    Text(
+                      'UID Placa Base: $uidActual',
+                      style: const TextStyle(color: Color(0xFF00E5FF), fontSize: 12),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: ctrlCliente,
+                      style: const TextStyle(color: Colors.white),
+                      decoration: const InputDecoration(
+                        labelText: 'Cliente / Establecimiento',
+                        filled: true,
+                        fillColor: Color(0xFF131C31),
+                        border: OutlineInputBorder(),
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    TextField(
+                      controller: ctrlSerial,
+                      onChanged: (_) => setModalState(() {}),
+                      style: const TextStyle(
+                        color: Color(0xFF00E5FF),
+                        fontFamily: 'Consolas',
+                        fontWeight: FontWeight.bold,
+                      ),
+                      decoration: InputDecoration(
+                        labelText: 'Serial (XXXXX-XXXXX-XXXXX-XXXXX-XXXXX)',
+                        filled: true,
+                        fillColor: const Color(0xFF131C31),
+                        border: const OutlineInputBorder(),
+                        suffixIcon: IconButton(
+                          icon: const Icon(Icons.content_paste, color: Color(0xFFFFAB00)),
+                          onPressed: () async {
+                            final clip = await Clipboard.getData('text/plain');
+                            final raw = (clip?.text ?? '').trim().toUpperCase();
+                            if (raw.isEmpty) return;
+                            final m = RegExp(r'[A-Z0-9]{5}(?:-[A-Z0-9]{5}){4}').firstMatch(raw);
+                            setModalState(() {
+                              ctrlSerial.text = m != null ? m.group(0)! : raw;
+                            });
+                          },
+                        ),
+                      ),
+                    ),
+                    if (info != null) ...[
+                      const SizedBox(height: 8),
+                      FutureBuilder<DateTime>(
+                        future: LicenseService.instance.obtenerFechaActivacionPersistida(
+                          ctrlSerial.text.trim().toUpperCase(),
+                          inicializarSiFalta: false,
+                        ),
+                        builder: (context, snap) {
+                          final baseFecha = snap.data ?? DateTime.now();
+                          final esPerp = info['es_perpetua'] == true;
+                          final meses = (info['meses'] as int?) ?? 0;
+                          final expFecha = LicenseService.instance.calcularFechaExpiracion(
+                            activadoEn: baseFecha,
+                            meses: meses,
+                            esPerpetua: esPerp,
+                          );
+                          final restante = _formatearCuentaRegresivaCafe(expFecha.difference(DateTime.now()));
+                          final textoVigencia = esPerp
+                              ? 'Vigencia: PERPETUA  |  Modulos: ${info['sec_modulos']}'
+                              : 'Vigencia: $meses meses • Quedan $restante  |  Modulos: ${info['sec_modulos']}';
+                          return Text(
+                            textoVigencia,
+                            style: const TextStyle(color: Color(0xFF00E676), fontSize: 12),
+                          );
+                        },
+                      ),
+                    ],
+                  ],
+                ),
+              ),
+              actions: [
+                TextButton(
+                  onPressed: () { dlgTimer?.cancel(); Navigator.of(ctx).pop(); },
+                  child: const Text('Cancelar', style: TextStyle(color: Colors.white70)),
+                ),
+                ElevatedButton(
+                  style: ElevatedButton.styleFrom(
+                    backgroundColor: const Color(0xFFFFAB00),
+                    foregroundColor: Colors.black,
+                  ),
+                  onPressed: () async {
+                    final messenger = ScaffoldMessenger.of(context);
+                    final nav = Navigator.of(ctx);
+                    final res = await LicenseService.instance.activarYGuardarSerial(
+                      serial: ctrlSerial.text,
+                      cliente: ctrlCliente.text,
+                    );
+                    if (!ctx.mounted) return;
+                    if (res is Map && res['ok'] == true) {
+                      nav.pop();
+                      await _cargarDatosDB();
+                      if (!mounted) return;
+                      messenger.showSnackBar(
+                        const SnackBar(
+                          backgroundColor: Colors.green,
+                          content: Text('Serial actualizado y guardado en AScafe.'),
+                        ),
+                      );
+                    } else {
+                      ScaffoldMessenger.of(ctx).showSnackBar(
+                        SnackBar(
+                          backgroundColor: Colors.redAccent,
+                          content: Text((res is Map ? res['motivo'] : null)?.toString() ?? 'Serial no valido.'),
+                        ),
+                      );
+                    }
+                  },
+                  child: const Text('Guardar Serial'),
+                ),
+              ],
+            );
+          },
+        );
+      },
     );
   }
 
@@ -1014,7 +1186,19 @@ class _AdminInventarioScreenState extends State<AdminInventarioScreen> {
             ),
           ),
           const SizedBox(width: 8),
-          ElevatedButton.icon(
+                      OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                foregroundColor: const Color(0xFFFFAB00),
+                side: const BorderSide(color: Color(0xFFFFAB00)),
+              ),
+              onPressed: _mostrarDialogoCambiarSerialAdmin,
+              icon: const Icon(Icons.vpn_key, size: 16),
+              label: const Text(
+                'Cambiar Serial',
+                style: TextStyle(fontSize: 11, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const SizedBox(width: 8),ElevatedButton.icon(
             style: ElevatedButton.styleFrom(
               backgroundColor: const Color(0xFFFFAB00),
               foregroundColor: Colors.black,
@@ -1137,3 +1321,9 @@ class _AdminInventarioScreenState extends State<AdminInventarioScreen> {
     );
   }
 }
+
+
+
+
+
+

@@ -1,0 +1,6 @@
+TERMINOS Y CONDICIONES DE USO - AVRORA SOFT - VIBOLA LLC
+
+1. PROPIEDAD INTELECTUAL: AScafe es un software propietario desarrollado por Avrora Soft - Vibola LLC. Todos los derechos reservados.
+2. LICENCIA DE USO: Se otorga al usuario una licencia no exclusiva para utilizar este sistema de punto de venta en sus equipos autorizados.
+3. RESTRICCIONES: Queda estrictamente prohibida la ingeniería inversa, descompilación o redistribución no autorizada del software.
+4. EXENCION DE GARANTIA: El software se suministra "tal cual", sin garantías explícitas o implícitas sobre su rendimiento operativo continuo.
